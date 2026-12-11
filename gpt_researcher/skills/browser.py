@@ -57,6 +57,7 @@ class BrowserManager:
             self.researcher.cfg,
             self.worker_pool,
             event_handler=getattr(self.researcher, "research_observer", None),
+            failure_sink=getattr(self.researcher, "source_fetch_failures", None),
         )
         self.researcher.add_research_sources(scraped_content)
         new_images = self.select_top_images(images, k=4)  # Select top 4 images

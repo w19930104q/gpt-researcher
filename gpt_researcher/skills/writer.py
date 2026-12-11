@@ -81,6 +81,9 @@ class ReportGenerator:
         # silently write a confident, sourced-looking report - abstain so it is visible.
         _ctx = "\n".join(context) if isinstance(context, list) else str(context or "")
         if not _ctx.strip():
+            unavailable_report = getattr(self.researcher, "build_source_unavailable_report", None)
+            if callable(unavailable_report):
+                return unavailable_report()
             return (
                 f'I could not gather any source material for "{self.researcher.query}". '
                 "No sources were retrieved (searches may have returned nothing or been "

@@ -6,7 +6,7 @@ autonomous research and report generation using LLMs and web search.
 
 import asyncio
 import json
-import os
+import logging
 from collections.abc import Callable
 from typing import Any, Optional
 
@@ -20,7 +20,17 @@ from .actions import (
     table_of_contents,
 )
 from .config import Config
-from .llm_provider import GenericLLMProvider
+from .citation_guard import (
+    DEFAULT_RESEARCH_TIME_LIMIT_SECONDS,
+    DEFAULT_WORDS_PER_PAGE,
+    ResearchDeadline,
+    build_all_sources_failed_report,
+    build_grounding_failure_report,
+    build_timeout_failure_report,
+    build_source_records,
+    enforce_citation_grounding,
+    validate_time_limit,
+)
 from .memory import Memory
 from .observability import ResearchObserver, emit_research_event
 from .prompts import get_prompt_family
@@ -84,6 +94,11 @@ class GPTResearcher:
         prompt_family: str | None = None,
         mcp_configs: list[dict] | None = None,
         mcp_max_iterations: int | None = None,
+        research_time_limit_seconds: float | None = None,
+        citation_grounding_enabled: bool | None = None,
+        citation_match_threshold: float | None = None,
+        target_source_count: int | None = None,
+        target_pages: int | None = None,
         mcp_strategy: str | None = None,
         research_observer: ResearchObserver | Callable[..., Any] | None = None,
         **kwargs
@@ -145,6 +160,12 @@ class GPTResearcher:
                 - "disabled": Skip MCP entirely, use only web retrievers
             research_observer: Optional callable or object with an ``on_event``
                 method. Observer failures never interrupt research.
+            research_time_limit_seconds: Whole-run wall-clock budget. Defaults
+                to ``RESEARCH_TIME_LIMIT_SECONDS`` (900 seconds / 15 minutes).
+            citation_grounding_enabled: Enable the citation-to-source gate.
+            citation_match_threshold: Minimum lexical evidence score.
+            target_source_count: Optional accepted-task source scale metadata.
+            target_pages: Optional requested page count used by task spec/CLI.
         """
         self.kwargs = kwargs
         self.query = query
@@ -184,6 +205,50 @@ class GPTResearcher:
         self.log_handler = log_handler
         self.research_observer = research_observer
         self.prompt_family = get_prompt_family(prompt_family or self.cfg.prompt_family, self.cfg)
+
+        # Citation grounding and the 15-minute acceptance deadline are part of
+        # the tracked runtime contract, not optional reporting cosmetics.
+        configured_time_limit = getattr(
+            self.cfg, "research_time_limit_seconds", DEFAULT_RESEARCH_TIME_LIMIT_SECONDS
+        )
+        self.research_time_limit_seconds = validate_time_limit(
+            research_time_limit_seconds
+            if research_time_limit_seconds is not None
+            else configured_time_limit
+        )
+        configured_grounding = getattr(self.cfg, "citation_grounding_enabled", True)
+        self.citation_grounding_enabled = (
+            configured_grounding if citation_grounding_enabled is None
+            else bool(citation_grounding_enabled)
+        )
+        self.citation_match_threshold = float(
+            citation_match_threshold
+            if citation_match_threshold is not None
+            else getattr(self.cfg, "citation_match_threshold", 0.58)
+        )
+        if not 0.0 <= self.citation_match_threshold <= 1.0:
+            raise ValueError("citation_match_threshold must be between 0 and 1")
+        self.target_source_count = (
+            int(target_source_count)
+            if target_source_count is not None
+            else int(getattr(self.cfg, "target_source_count", 0) or 0)
+        ) or None
+        self.target_pages = (
+            int(target_pages)
+            if target_pages is not None
+            else int(getattr(self.cfg, "target_pages", 0) or 0)
+        ) or None
+        if self.target_pages is not None:
+            # The task contract expresses length in rendered pages. The report
+            # prompt consumes TOTAL_WORDS, so translate five pages to the
+            # documented ~500 words/page budget before report generation.
+            self.cfg.total_words = self.target_pages * DEFAULT_WORDS_PER_PAGE
+        self.deadline = ResearchDeadline(self.research_time_limit_seconds)
+        self.source_fetch_failures: list[dict[str, Any]] = []
+        self.citation_audit = None
+        self.grounding_enforcement = None
+        self.research_status = "initialized"
+        self.failure_reason_code: str | None = None
         
         # Process MCP configurations if provided
         self.mcp_configs = mcp_configs
@@ -518,11 +583,193 @@ class GPTResearcher:
             available_images=self.available_images,  # Pass pre-generated images
         )
 
+        # Deterministic source-grounding gate.  The LLM prompt asks for
+        # citations, but the published string is checked against the actual
+        # scraped source text here so a fabricated number/link cannot pass.
+        if self.citation_grounding_enabled:
+            report = await self.enforce_citation_grounding(report, stage="write_report")
+
         await self._log_event("research", step="report_completed", details={
             "report_length": len(report),
             "images_embedded": len(self.available_images) if has_available_images else 0,
         })
         return report
+
+    def get_source_records(self) -> list[Any]:
+        """Merge collected source payloads, scrape failures, and visited URLs."""
+
+        return build_source_records(
+            self.research_sources,
+            failures=self.source_fetch_failures,
+            attempted_urls=self.visited_urls,
+        )
+
+    def build_source_unavailable_report(self) -> str:
+        """Return the explicit all-sources-failed report for empty context."""
+
+        records = self.get_source_records()
+        target_count = self.target_source_count or len(self.source_urls or [])
+        return build_all_sources_failed_report(
+            query=self.query,
+            records=records,
+            failures=self.source_fetch_failures,
+            attempted_urls=self.visited_urls,
+            target_source_count=target_count or None,
+        )
+
+    async def enforce_citation_grounding(
+        self, report: str, *, stage: str = "report"
+    ) -> str:
+        """Audit and sanitize a finished report against collected source text.
+
+        The gate removes unsupported claim units and invalid reference entries.
+        If the run attempted sources but none has readable content, it returns
+        an explicit failure report instead of a confident uncited document.
+        """
+
+        if not self.citation_grounding_enabled or not isinstance(report, str) or not report.strip():
+            return report
+
+        records = self.get_source_records()
+        usable_sources = [record for record in records if record.has_content]
+        attempted_sources = bool(
+            self.source_urls or self.source_fetch_failures or self.visited_urls
+        )
+
+        if not usable_sources and attempted_sources:
+            failure_report = self.build_source_unavailable_report()
+            self.research_status = "failed"
+            self.failure_reason_code = "ALL_SOURCES_FETCH_FAILED"
+            self.citation_audit = None
+            logging.getLogger("research").warning(
+                "Citation grounding blocked %s: no readable source content "
+                "(records=%s, failures=%s)",
+                stage, len(records), len(self.source_fetch_failures),
+            )
+            await self.emit_research_event(
+                "citation_grounding_failed",
+                stage=stage,
+                reason_code="ALL_SOURCES_FETCH_FAILED",
+                source_count=len(records),
+                failure_count=len(self.source_fetch_failures),
+            )
+            return failure_report
+
+        if not usable_sources:
+            # Some integrations supply pre-formed context without the scraper
+            # source registry.  Do not invent a fetch failure; callers that use
+            # the standard research path always populate source records.
+            await self.emit_research_event(
+                "citation_grounding_skipped",
+                stage=stage,
+                reason_code="NO_SOURCE_REGISTRY",
+            )
+            return report
+
+        enforcement = enforce_citation_grounding(
+            report,
+            records,
+            threshold=self.citation_match_threshold,
+        )
+        self.grounding_enforcement = enforcement
+        self.citation_audit = enforcement.audit
+
+        if enforcement.status in {"no_verifiable_claims", "failed"} or not enforcement.audit.valid:
+            failure_report = build_grounding_failure_report(
+                query=self.query,
+                audit=enforcement.audit,
+                removed_count=len(enforcement.removed_units),
+            )
+            self.research_status = "failed"
+            self.failure_reason_code = "CITATION_GROUNDING_FAILED"
+            logging.getLogger("research").warning(
+                "Citation grounding produced no verifiable report content at %s", stage
+            )
+            await self.emit_research_event(
+                "citation_grounding_failed",
+                stage=stage,
+                reason_code="CITATION_GROUNDING_FAILED",
+                invalid_citations=len(enforcement.audit.invalid_citations),
+                uncited_claims=len(enforcement.audit.unsupported_claims),
+            )
+            return failure_report
+
+        self.research_status = (
+            "completed" if enforcement.status == "grounded" else "grounded_after_cleanup"
+        )
+        self.failure_reason_code = None
+        if enforcement.changed:
+            logging.getLogger("research").warning(
+                "Citation grounding removed %s unsupported unit(s) at %s",
+                len(enforcement.removed_units), stage,
+            )
+        await self.emit_research_event(
+            "citation_grounding_completed",
+            stage=stage,
+            status=enforcement.status,
+            citation_count=len(enforcement.audit.citations),
+            supported_citation_count=sum(c.supported for c in enforcement.audit.citations),
+            removed_unit_count=len(enforcement.removed_units),
+            usable_source_count=len(usable_sources),
+        )
+        return enforcement.report
+
+    async def run_full_research(self, on_progress=None) -> dict[str, Any]:
+        """Run conduct + writing under the configured whole-task deadline.
+
+        Returns a result dictionary.  Timeouts and grounding failures are
+        represented by an explicit markdown ``report`` and ``status='failed'``
+        rather than an unhandled traceback.
+        """
+
+        self.deadline.reset()
+        self.research_status = "running"
+        limit = self.research_time_limit_seconds
+        try:
+            if limit > 0:
+                async with asyncio.timeout(limit):
+                    context = await self.conduct_research(on_progress=on_progress)
+                    report = await self.write_report()
+            else:
+                context = await self.conduct_research(on_progress=on_progress)
+                report = await self.write_report()
+        except TimeoutError:
+            elapsed = self.deadline.elapsed_seconds
+            usable_sources = len([r for r in self.get_source_records() if r.has_content])
+            report = build_timeout_failure_report(
+                query=self.query,
+                limit_seconds=limit,
+                elapsed_seconds=elapsed,
+                stage="conduct_research_and_report_writing",
+                usable_source_count=usable_sources,
+            )
+            self.research_status = "failed"
+            self.failure_reason_code = "RESEARCH_TIMEOUT"
+            await self.emit_research_event(
+                "research_timeout",
+                reason_code="RESEARCH_TIMEOUT",
+                limit_seconds=limit,
+                elapsed_seconds=elapsed,
+                usable_source_count=usable_sources,
+            )
+            return {
+                "status": "failed",
+                "reason_code": "RESEARCH_TIMEOUT",
+                "report": report,
+                "context": self.context,
+                "elapsed_seconds": elapsed,
+                "researcher": self,
+            }
+
+        status = self.research_status if self.research_status != "running" else "completed"
+        return {
+            "status": status,
+            "reason_code": self.failure_reason_code,
+            "report": report,
+            "context": context,
+            "elapsed_seconds": self.deadline.elapsed_seconds,
+            "researcher": self,
+        }
 
     async def write_report_conclusion(self, report_body: str) -> str:
         """Write the conclusion section of the report.

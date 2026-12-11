@@ -10,7 +10,11 @@ logger = get_formatted_logger()
 
 
 async def scrape_urls(
-    urls, cfg: Config, worker_pool: WorkerPool, event_handler=None
+    urls,
+    cfg: Config,
+    worker_pool: WorkerPool,
+    event_handler=None,
+    failure_sink: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """
     Scrapes the urls
@@ -40,6 +44,15 @@ async def scrape_urls(
             event_handler=event_handler,
         )
         scraped_data = await scraper.run()
+        if isinstance(failure_sink, list):
+            for item in getattr(scraper, "last_results", []):
+                if not isinstance(item, dict) or item.get("raw_content") is not None:
+                    continue
+                failure_sink.append({
+                    "url": item.get("url") or "",
+                    "title": item.get("title") or "",
+                    "failure_reason": item.get("failure_reason") or "CONTENT_UNAVAILABLE",
+                })
         for item in scraped_data:
             if not isinstance(item, dict):
                 continue

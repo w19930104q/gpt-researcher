@@ -47,6 +47,17 @@ DEFAULT_CONFIG: BaseConfig = {
     "MCP_ALLOWED_ROOT_PATHS": [],  # List of allowed root paths for local file access
     "MCP_STRATEGY": "fast",  # MCP execution strategy: "fast", "deep", "disabled"
     "REASONING_EFFORT": "medium",
+
+    # Whole-task wall-clock budget. The acceptance scenario is ten sources and
+    # a five-page report and must finish within 15 minutes (900 seconds). Set
+    # to 0 to disable the outer deadline for explicit long-running operations.
+    "RESEARCH_TIME_LIMIT_SECONDS": 900.0,
+    # Enforce citation-to-original-sentence grounding before publishing.
+    "CITATION_GROUNDING_ENABLED": True,
+    "CITATION_MATCH_THRESHOLD": 0.58,
+    # 0 means the caller did not specify an exact source/page scale.
+    "TARGET_SOURCE_COUNT": 0,
+    "TARGET_PAGES": 0,
     
     # Image generation settings (optional - requires GOOGLE_API_KEY)
     # Free tier models: gemini-2.5-flash-image

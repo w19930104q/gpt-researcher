@@ -959,7 +959,11 @@ class ResearchConductor:
                                 "url": url,
                                 "raw_content": raw_content,
                             })
-                            self.researcher.add_research_sources([{"url": url}])
+                            self.researcher.add_research_sources([{
+                                "url": url,
+                                "title": result.get("title", "") or "",
+                                "raw_content": raw_content,
+                            }])
                             # #2100: prefetched URLs must join visited_urls like scraped
                             # ones do in _get_new_urls, or repeats re-merge and references vanish.
                             self.researcher.visited_urls.add(url)
@@ -979,7 +983,11 @@ class ResearchConductor:
                             "url": url,
                             "raw_content": raw_content,
                         })
-                        self.researcher.add_research_sources([{"url": url}])
+                        self.researcher.add_research_sources([{
+                            "url": url,
+                            "title": result.get("title", "") or "",
+                            "raw_content": raw_content,
+                        }])
                         # #2100: same visited_urls bookkeeping as above.
                         self.researcher.visited_urls.add(url)
                         await self._emit_research_event(

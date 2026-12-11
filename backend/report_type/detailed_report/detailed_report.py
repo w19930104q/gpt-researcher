@@ -5,6 +5,7 @@ from typing import List, Dict, Set, Optional, Any
 from fastapi import WebSocket
 
 from gpt_researcher import GPTResearcher
+from gpt_researcher.citation_guard import build_timeout_failure_report
 
 
 class DetailedReport:
@@ -25,6 +26,8 @@ class DetailedReport:
         mcp_configs=None,
         mcp_strategy=None,
         max_search_results=None,
+        target_pages: int | None = None,
+        time_limit_seconds: float | None = None,
     ):
         self.query = query
         self.report_type = report_type
@@ -39,6 +42,8 @@ class DetailedReport:
         self.headers = headers or {}
         self.complement_source_urls = complement_source_urls
         self.max_search_results = max_search_results
+        self.target_pages = target_pages
+        self.time_limit_seconds = time_limit_seconds
         
         # Generate a unique research ID for this report
         self.research_id = self._generate_research_id(query)
@@ -69,6 +74,14 @@ class DetailedReport:
         # Override max_search_results_per_query if provided by user
         if max_search_results is not None:
             self.gpt_researcher.cfg.max_search_results_per_query = int(max_search_results)
+        if target_pages is not None and int(target_pages) > 0:
+            self.gpt_researcher.target_pages = int(target_pages)
+            self.gpt_researcher.cfg.total_words = int(target_pages) * 500
+        if time_limit_seconds is not None:
+            self.gpt_researcher.research_time_limit_seconds = float(time_limit_seconds)
+            self.gpt_researcher.deadline = type(self.gpt_researcher.deadline)(
+                self.gpt_researcher.research_time_limit_seconds
+            )
         self.existing_headers: List[Dict] = []
         self.global_written_sections: List[str] = []
         self.global_urls: Set[str] = set(
@@ -81,13 +94,48 @@ class DetailedReport:
         return f"detailed_{timestamp}_{query_hash}"
 
     async def run(self) -> str:
+        started_at = time.monotonic()
+        limit = float(
+            self.time_limit_seconds
+            if self.time_limit_seconds is not None
+            else getattr(self.gpt_researcher, "research_time_limit_seconds", 900.0)
+        )
+        try:
+            if limit > 0:
+                async with asyncio.timeout(limit):
+                    report = await self._run_pipeline()
+                    report = await self.gpt_researcher.enforce_citation_grounding(
+                        report, stage="detailed_report"
+                    )
+            else:
+                report = await self._run_pipeline()
+                report = await self.gpt_researcher.enforce_citation_grounding(
+                    report, stage="detailed_report"
+                )
+            return report
+        except TimeoutError:
+            elapsed = time.monotonic() - started_at
+            usable_sources = len([
+                record for record in self.gpt_researcher.get_source_records()
+                if record.has_content
+            ]) if hasattr(self.gpt_researcher, "get_source_records") else 0
+            self.gpt_researcher.research_status = "failed"
+            self.gpt_researcher.failure_reason_code = "RESEARCH_TIMEOUT"
+            return build_timeout_failure_report(
+                query=self.query,
+                limit_seconds=limit,
+                elapsed_seconds=elapsed,
+                stage="detailed_report",
+                usable_source_count=usable_sources,
+            )
+
+    async def _run_pipeline(self) -> str:
         await self._initial_research()
         subtopics = await self._get_all_subtopics()
         report_introduction = await self.gpt_researcher.write_introduction()
         _, report_body = await self._generate_subtopic_reports(subtopics)
         self.gpt_researcher.visited_urls.update(self.global_urls)
-        report = await self._construct_detailed_report(report_introduction, report_body)
-        return report
+        return await self._construct_detailed_report(report_introduction, report_body)
 
     async def _initial_research(self) -> None:
         await self.gpt_researcher.conduct_research()
@@ -147,12 +195,26 @@ class DetailedReport:
             config_path=self.config_path,
             # Propagate MCP configuration so follow-up researchers can use MCP
             mcp_configs=self.gpt_researcher.mcp_configs,
-            mcp_strategy=self.gpt_researcher.mcp_strategy
+            mcp_strategy=self.gpt_researcher.mcp_strategy,
+            research_time_limit_seconds=getattr(
+                self.gpt_researcher, "research_time_limit_seconds", None
+            ),
+            citation_grounding_enabled=getattr(
+                self.gpt_researcher, "citation_grounding_enabled", True
+            ),
+            citation_match_threshold=getattr(
+                self.gpt_researcher, "citation_match_threshold", None
+            ),
+            target_source_count=getattr(self.gpt_researcher, "target_source_count", None),
+            target_pages=getattr(self.gpt_researcher, "target_pages", None),
         )
 
         # Propagate max_search_results override to subtopic researcher
         if self.max_search_results is not None:
             subtopic_assistant.cfg.max_search_results_per_query = int(self.max_search_results)
+        main_cfg = getattr(self.gpt_researcher, "cfg", None)
+        if getattr(main_cfg, "total_words", None):
+            subtopic_assistant.cfg.total_words = main_cfg.total_words
 
         await subtopic_assistant.conduct_research()
 
@@ -187,6 +249,16 @@ class DetailedReport:
         self.gpt_researcher.add_costs(subtopic_assistant.get_costs())
         self.global_written_sections.extend(self.gpt_researcher.extract_sections(subtopic_report))
         self.global_urls.update(subtopic_assistant.visited_urls)
+
+        # The final detailed report is audited by the main researcher. Merge
+        # source text and scrape diagnostics collected by each sub-researcher
+        # so citations in subtopic sections are checked against their originals.
+        get_sources = getattr(subtopic_assistant, "get_research_sources", None)
+        if callable(get_sources):
+            self.gpt_researcher.add_research_sources(get_sources())
+        sub_failures = getattr(subtopic_assistant, "source_fetch_failures", None)
+        if isinstance(sub_failures, list):
+            self.gpt_researcher.source_fetch_failures.extend(sub_failures)
 
         self.existing_headers.append({
             "subtopic task": current_subtopic_task,

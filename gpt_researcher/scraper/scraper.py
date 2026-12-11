@@ -147,6 +147,11 @@ class Scraper:
         self.logger = logging.getLogger(__name__)
         self.worker_pool = worker_pool
         self.event_handler = event_handler
+        # Full per-URL outcomes, including rows with raw_content=None.  ``run``
+        # returns only successful rows to preserve the historical API, while
+        # callers that need an explainable all-sources-failed report can read
+        # this diagnostic list.
+        self.last_results: list[dict] = []
 
         # Log deduplication results if duplicates were found
         if duplicates_removed > 0:
@@ -162,6 +167,7 @@ class Scraper:
         contents = await asyncio.gather(
             *(self.extract_data_from_url(url, self.session) for url in self.urls)
         )
+        self.last_results = [content for content in contents if isinstance(content, dict)]
 
         for content in contents:
             if not isinstance(content, dict):
@@ -244,6 +250,7 @@ class Scraper:
                         "raw_content": None,
                         "image_urls": [],
                         "title": "",
+                        "failure_reason": "UNSAFE_URL",
                     }
 
                 Scraper = self.get_scraper(link)
@@ -299,6 +306,7 @@ class Scraper:
                         "raw_content": None,
                         "image_urls": [],
                         "title": title,
+                        "failure_reason": "PDF_RETRY_UNUSABLE",
                     }
 
                 return {
@@ -310,7 +318,13 @@ class Scraper:
 
             except Exception as e:
                 self.logger.error(f"Error processing {link}: {str(e)}")
-                return {"url": link, "raw_content": None, "image_urls": [], "title": ""}
+                return {
+                    "url": link,
+                    "raw_content": None,
+                    "image_urls": [],
+                    "title": "",
+                    "failure_reason": "FETCH_EXCEPTION",
+                }
 
     def _reject(self, link, title, reason):
         """Treat a fetched-but-unusable page as a scrape failure, in the same

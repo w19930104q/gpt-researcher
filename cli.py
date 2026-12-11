@@ -11,6 +11,8 @@ python cli.py "<query>" --report_type <report_type> --tone <tone> --query_domain
 import argparse
 import asyncio
 import re
+import sys
+import time
 from argparse import RawTextHelpFormatter
 from datetime import datetime
 from pathlib import Path
@@ -21,6 +23,7 @@ from dotenv import load_dotenv
 from backend.report_type import DetailedReport
 from backend.utils import write_md_to_pdf, write_md_to_word
 from gpt_researcher import GPTResearcher
+from gpt_researcher.citation_guard import build_timeout_failure_report, validate_time_limit
 from gpt_researcher.utils.enum import ReportSource, ReportType, Tone
 from gpt_researcher.utils.llm import create_chat_completion
 
@@ -132,6 +135,28 @@ cli.add_argument(
     "--no-docx",
     action="store_true",
     help="Skip DOCX generation (generate markdown and PDF only)."
+)
+
+cli.add_argument(
+    "--time-limit-seconds",
+    type=validate_time_limit,
+    default=None,
+    help="Whole research deadline in seconds (default: RESEARCH_TIME_LIMIT_SECONDS "
+         "or 900 / 15 minutes; 0 disables the outer deadline)."
+)
+
+cli.add_argument(
+    "--target-sources",
+    type=int,
+    default=None,
+    help="Optional exact source count for the task specification (e.g. 10)."
+)
+
+cli.add_argument(
+    "--target-pages",
+    type=int,
+    default=None,
+    help="Optional requested report length in pages (e.g. 5; uses about 500 words/page)."
 )
 
 # =============================================================================
@@ -302,6 +327,8 @@ async def main(args):
             report_type="research_report",
             report_source=args.report_source,
             tone=tone_map[args.tone],
+            target_pages=args.target_pages,
+            time_limit_seconds=args.time_limit_seconds,
         )
 
         report = await detailed_report.run()
@@ -315,12 +342,47 @@ async def main(args):
             report_type=args.report_type,
             report_source=args.report_source,
             tone=tone_map[args.tone],
-            encoding=args.encoding
+            encoding=args.encoding,
+            research_time_limit_seconds=args.time_limit_seconds,
+            target_source_count=args.target_sources,
+            target_pages=args.target_pages,
         )
 
-        await researcher.conduct_research()
+        time_limit = float(
+            getattr(researcher, "research_time_limit_seconds", 900.0)
+        )
+        started_at = time.monotonic()
+        try:
+            if time_limit > 0:
+                async with asyncio.timeout(time_limit):
+                    await researcher.conduct_research()
+                    report = await researcher.write_report()
+            else:
+                await researcher.conduct_research()
+                report = await researcher.write_report()
+        except TimeoutError:
+            elapsed = time.monotonic() - started_at
+            usable_sources = len([
+                record for record in researcher.get_source_records()
+                if record.has_content
+            ]) if hasattr(researcher, "get_source_records") else 0
+            report = build_timeout_failure_report(
+                query=args.query,
+                limit_seconds=time_limit,
+                elapsed_seconds=elapsed,
+                stage="cli_research_report",
+                usable_source_count=usable_sources,
+            )
+            if hasattr(researcher, "research_status"):
+                researcher.research_status = "failed"
+            if hasattr(researcher, "failure_reason_code"):
+                researcher.failure_reason_code = "RESEARCH_TIMEOUT"
+            print(
+                f"ERROR: research exceeded {time_limit:g}s; wrote an explainable timeout report.",
+                file=sys.stderr,
+            )
 
-        report = await researcher.write_report()
+    run_failed = bool(getattr(researcher, "failure_reason_code", None))
 
     # ------------------------------------------------------------------
     # Write the report: LLM-generated title -> safe filename stem,
@@ -328,7 +390,11 @@ async def main(args):
     # ------------------------------------------------------------------
     task_id = str(uuid4())
 
-    raw_title = await _generate_task_title(args.query, report, researcher)
+    if run_failed:
+        reason_code = getattr(researcher, "failure_reason_code", "RESEARCH_FAILURE") or "RESEARCH_FAILURE"
+        raw_title = f"research-failure-{str(reason_code).lower().replace('_', '-')}"
+    else:
+        raw_title = await _generate_task_title(args.query, report, researcher)
     safe_stem = _sanitize_filename(raw_title)
     print(f"Task title: {raw_title}  ->  filename stem: {safe_stem}")
 
@@ -344,8 +410,9 @@ async def main(args):
     # PDF/DOCX share the same stem so the three files stay grouped together.
     shared_stem = md_path.stem
 
-    # Generate PDF if not disabled
-    if not args.no_pdf:
+    # Failure outputs are markdown diagnostics; skip expensive document
+    # rendering and any additional model title work after a blocked run.
+    if not run_failed and not args.no_pdf:
         try:
             pdf_path = await write_md_to_pdf(final_markdown, shared_stem)
             if pdf_path:
@@ -353,8 +420,7 @@ async def main(args):
         except Exception as e:
             print(f"Warning: PDF generation failed: {e}")
 
-    # Generate DOCX if not disabled
-    if not args.no_docx:
+    if not run_failed and not args.no_docx:
         try:
             docx_path = await write_md_to_word(final_markdown, shared_stem)
             if docx_path:
@@ -362,7 +428,9 @@ async def main(args):
         except Exception as e:
             print(f"Warning: DOCX generation failed: {e}")
 
+    return 1 if run_failed else 0
+
 if __name__ == "__main__":
     load_dotenv()
     args = cli.parse_args()
-    asyncio.run(main(args))
+    raise SystemExit(asyncio.run(main(args)))

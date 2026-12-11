@@ -1,9 +1,11 @@
+import asyncio
 import hashlib
 import time
 from fastapi import WebSocket
 from typing import Any
 
 from gpt_researcher import GPTResearcher
+from gpt_researcher.citation_guard import build_timeout_failure_report
 
 
 class BasicReport:
@@ -70,6 +72,29 @@ class BasicReport:
         return f"research_{timestamp}_{query_hash}"
 
     async def run(self):
-        await self.gpt_researcher.conduct_research()
-        report = await self.gpt_researcher.write_report()
-        return report
+        started_at = time.monotonic()
+        limit = float(getattr(self.gpt_researcher, "research_time_limit_seconds", 900.0))
+        try:
+            if limit > 0:
+                async with asyncio.timeout(limit):
+                    await self.gpt_researcher.conduct_research()
+                    report = await self.gpt_researcher.write_report()
+            else:
+                await self.gpt_researcher.conduct_research()
+                report = await self.gpt_researcher.write_report()
+            return report
+        except TimeoutError:
+            elapsed = time.monotonic() - started_at
+            usable_sources = len([
+                record for record in self.gpt_researcher.get_source_records()
+                if record.has_content
+            ])
+            self.gpt_researcher.research_status = "failed"
+            self.gpt_researcher.failure_reason_code = "RESEARCH_TIMEOUT"
+            return build_timeout_failure_report(
+                query=self.query,
+                limit_seconds=limit,
+                elapsed_seconds=elapsed,
+                stage="basic_report",
+                usable_source_count=usable_sources,
+            )

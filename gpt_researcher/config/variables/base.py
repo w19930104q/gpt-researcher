@@ -44,6 +44,12 @@ class BaseConfig(TypedDict):
     MCP_ALLOWED_ROOT_PATHS: List[str]
     MCP_STRATEGY: str
     REASONING_EFFORT: str
+    # Research execution and citation grounding contract.
+    RESEARCH_TIME_LIMIT_SECONDS: float
+    CITATION_GROUNDING_ENABLED: bool
+    CITATION_MATCH_THRESHOLD: float
+    TARGET_SOURCE_COUNT: int
+    TARGET_PAGES: int
     # Image generation settings
     IMAGE_GENERATION_MODEL: Union[str, None]
     IMAGE_GENERATION_MAX_IMAGES: int

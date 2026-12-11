@@ -14,12 +14,16 @@ from gpt_researcher.skills.researcher import ResearchConductor
 
 
 @pytest.fixture
-def offline_report(monkeypatch):
+def offline_report(monkeypatch, tmp_path):
     # Keep the real constructors, Config, conductor routing and report assembly.
     # Replace only agent/model generation, document I/O and external searching.
     for key in DEFAULT_CONFIG:
         monkeypatch.delenv(key, raising=False)
     monkeypatch.delenv("CONFIG_PATH", raising=False)
+    # Resume state is a production feature, but these configuration-propagation
+    # tests need a fresh checkpoint namespace per parametrized invocation.
+    monkeypatch.setenv("GPTR_REPORT_CHECKPOINT_DIR", str(tmp_path / "report_checkpoints"))
+    monkeypatch.delenv("GPTR_REPORT_CHECKPOINT_PATH", raising=False)
     monkeypatch.setattr(
         "gpt_researcher.agent.choose_agent",
         AsyncMock(return_value=("Research agent", "Research role")),

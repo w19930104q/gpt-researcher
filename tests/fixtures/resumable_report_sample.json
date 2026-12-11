@@ -1,0 +1,26 @@
+{
+  "query": "Resumable long-form report sample",
+  "expected_section_count": 3,
+  "sections": [
+    {
+      "task": "Executive summary",
+      "title": "Executive summary",
+      "report": "## Executive summary\n\nThis is the preserved first chapter from the sample. It must be reused byte-for-byte after an interruption.\n\n[source](https://example.com/executive-summary)",
+      "visited_urls": ["https://example.com/executive-summary"]
+    },
+    {
+      "task": "Market analysis",
+      "title": "Market analysis",
+      "report": "## Market analysis\n\nThis is the second sample chapter. The first interrupted run stops while generating this chapter.\n\n[source](https://example.com/market-analysis)",
+      "visited_urls": ["https://example.com/market-analysis"]
+    },
+    {
+      "task": "Recommendations",
+      "title": "Recommendations",
+      "report": "## Recommendations\n\nThis is the third sample chapter generated only after the first resume.\n\n[source](https://example.com/recommendations)",
+      "visited_urls": ["https://example.com/recommendations"]
+    }
+  ],
+  "introduction": "# Resumable sample introduction\n\nThe introduction is also persisted.",
+  "conclusion": "## Conclusion\n\nThe sample conclusion closes the report."
+}

@@ -10,6 +10,7 @@ python cli.py "<query>" --report_type <report_type> --tone <tone> --query_domain
 """
 import argparse
 import asyncio
+import os
 import re
 from argparse import RawTextHelpFormatter
 from datetime import datetime
@@ -132,6 +133,29 @@ cli.add_argument(
     "--no-docx",
     action="store_true",
     help="Skip DOCX generation (generate markdown and PDF only)."
+)
+
+cli.add_argument(
+    "--checkpoint-dir",
+    type=str,
+    default=os.getenv("GPTR_REPORT_CHECKPOINT_DIR"),
+    help=(
+        "Directory for resumable detailed-report chapter checkpoints "
+        "(default: outputs/report_checkpoints, or GPTR_REPORT_CHECKPOINT_DIR)."
+    ),
+)
+
+cli.add_argument(
+    "--checkpoint-path",
+    type=str,
+    default=os.getenv("GPTR_REPORT_CHECKPOINT_PATH"),
+    help="Exact checkpoint JSON file to use for a resumable detailed report.",
+)
+
+cli.add_argument(
+    "--no-resume",
+    action="store_true",
+    help="Ignore an existing chapter checkpoint and generate the report from scratch.",
 )
 
 # =============================================================================
@@ -302,6 +326,9 @@ async def main(args):
             report_type="research_report",
             report_source=args.report_source,
             tone=tone_map[args.tone],
+            checkpoint_dir=args.checkpoint_dir,
+            checkpoint_path=args.checkpoint_path,
+            resume=not args.no_resume,
         )
 
         report = await detailed_report.run()

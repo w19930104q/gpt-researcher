@@ -309,6 +309,12 @@ footer a:hover {
     border-radius: 12px;
 }
 
+#reportContainer.stream-failed {
+    border: 1px solid rgba(220, 53, 69, 0.85);
+    box-shadow: 0 0 0 3px rgba(220, 53, 69, 0.16);
+    background-color: rgba(220, 53, 69, 0.08);
+}
+
 #reportContainer h1,
 #reportContainer h2,
 #reportContainer h3 {

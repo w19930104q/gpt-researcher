@@ -5,6 +5,7 @@ import re
 import time
 import shutil
 import traceback
+import uuid
 from typing import Awaitable, Dict, List, Any
 from fastapi.responses import JSONResponse, FileResponse
 from gpt_researcher.document.document import DocumentLoader
@@ -26,6 +27,12 @@ import hashlib
 
 from .multi_agent_runner import run_multi_agent_task
 from .ws_security import restrict_client_mcp_configs
+from .event_stream import (
+    TaskEventBroker,
+    TaskEventBridge,
+    default_task_broker,
+    stage_context,
+)
 
 # Import chat agent
 try:
@@ -153,40 +160,239 @@ async def handle_start_command(websocket, data: str, manager):
 
     if not task or not report_type:
         print("Error: Missing task or report_type")
+        await _send_manager_error(
+            manager,
+            websocket,
+            "bad_request",
+            "Missing task or report_type",
+        )
         return
-
-    # Create logs handler with websocket and task
-    logs_handler = CustomLogsHandler(websocket, task)
-    # Initialize log content with query
-    await logs_handler.send_json({
-        "query": task,
-        "sources": [],
-        "context": [],
-        "report": ""
-    })
 
     sanitized_filename = sanitize_filename(f"task_{int(time.time())}_{task}")
 
-    report = await manager.start_streaming(
-        task,
-        report_type,
-        report_source,
-        source_urls,
-        document_urls,
-        tone,
-        websocket,
-        headers,
-        query_domains,
-        mcp_enabled,
-        mcp_strategy,
-        mcp_configs,
-        max_search_results,
+    task_id = _extract_task_id(json_data)
+    broker = _manager_broker(manager)
+    task_stream = broker.get_task(task_id)
+
+    # A second start command for an already-running/finished task is a
+    # subscription, not a second execution of the same research task.
+    if task_stream is not None and task_stream.runner_claimed:
+        _attach_socket_to_task(manager, websocket, task_id)
+        return
+
+    task_stream = broker.get_or_create_task(
+        task_id,
+        request={
+            "task": task,
+            "report_type": report_type,
+            "report_source": report_source,
+            "tone": tone,
+        },
     )
-    report = str(report)
-    file_paths = await generate_report_files(report, sanitized_filename)
-    # Add JSON log path to file_paths
-    file_paths["json"] = os.path.relpath(logs_handler.log_file)
-    await send_file_paths(websocket, file_paths)
+    if not broker.claim_runner(task_stream):
+        _attach_socket_to_task(manager, websocket, task_id)
+        return
+
+    # The command socket is the first subscriber.  Query-string subscriptions
+    # may already have attached it; subscribe_task is idempotent per task.
+    _attach_socket_to_task(manager, websocket, task_id)
+    bridge = TaskEventBridge(broker, task_id)
+
+    await broker.publish(
+        task_id,
+        {
+            "type": "task",
+            "event": "task_started",
+            "status": "running",
+            "request": {
+                "task": task,
+                "report_type": report_type,
+                "report_source": report_source,
+                "tone": tone,
+            },
+        },
+    )
+
+    logs_handler = CustomLogsHandler(bridge, task)
+    try:
+        async with stage_context(bridge, "prepare", "Preparing research task"):
+            # Initialize log content with query.  The bridge assigns the same
+            # sequence to this legacy event for every subscriber.
+            await logs_handler.send_json({
+                "query": task,
+                "sources": [],
+                "context": [],
+                "report": ""
+            })
+
+        async with stage_context(bridge, "research_pipeline", "Running research pipeline"):
+            report = await manager.start_streaming(
+                task,
+                report_type,
+                report_source,
+                source_urls,
+                document_urls,
+                tone,
+                bridge,
+                headers,
+                query_domains,
+                mcp_enabled,
+                mcp_strategy,
+                mcp_configs,
+                max_search_results,
+            )
+        report = str(report)
+
+        async with stage_context(bridge, "publish_files", "Writing report files"):
+            file_paths = await generate_report_files(report, sanitized_filename)
+            # Add JSON log path to file_paths
+            file_paths["json"] = os.path.relpath(logs_handler.log_file)
+
+        # Preserve the historical terminal ``path`` message consumed by the
+        # classic frontend.  It is published only after the complete report and
+        # all output files have been produced successfully.
+        await broker.publish(
+            task_id,
+            {
+                "type": "path",
+                "event": "task_succeeded",
+                "status": "succeeded",
+                "output": file_paths,
+                "report": report,
+            },
+        )
+        await broker.mark_succeeded(
+            task_id,
+            report=report,
+            result={"paths": file_paths},
+        )
+    except Exception as exc:
+        logger.error(f"Research task {task_id} failed: {exc}\n{traceback.format_exc()}")
+        await broker.mark_failed(task_id, exc, stage="task")
+        # Keep compatibility with direct/test doubles that do not route through
+        # a real WebSocketManager broker subscription.
+        if not isinstance(getattr(manager, "task_broker", None), TaskEventBroker):
+            try:
+                await websocket.send_json({
+                    "type": "error",
+                    "event": "task_failed",
+                    "task_id": task_id,
+                    "output": f"Error: {exc}",
+                    "error": {"type": type(exc).__name__, "message": str(exc)},
+                })
+            except Exception:
+                logger.debug("Failed to deliver task failure to test websocket", exc_info=True)
+
+
+def _extract_task_id(json_data: Dict[str, Any]) -> str:
+    for key in (
+        "task_id",
+        "taskId",
+        "stream_id",
+        "streamId",
+        "subscription_id",
+        "subscriptionId",
+    ):
+        value = json_data.get(key)
+        if value is not None and str(value).strip():
+            return str(value).strip()
+    return uuid.uuid4().hex
+
+
+def _manager_broker(manager: Any) -> TaskEventBroker:
+    broker = getattr(manager, "task_broker", None)
+    return broker if isinstance(broker, TaskEventBroker) else default_task_broker
+
+
+def _attach_socket_to_task(
+    manager: Any,
+    websocket: Any,
+    task_id: str,
+    after_seq: int = 0,
+    *,
+    create_if_missing: bool = False,
+) -> Any:
+    subscribe = getattr(manager, "subscribe_task", None)
+    if not callable(subscribe):
+        return None
+    try:
+        return subscribe(
+            websocket,
+            task_id,
+            after_seq,
+            create_if_missing=create_if_missing,
+        )
+    except TypeError:
+        # Test doubles and older custom managers may use a simpler signature.
+        return subscribe(websocket, task_id)
+
+
+async def _send_manager_error(manager: Any, websocket: Any, event: str, message: str) -> None:
+    payload = {"type": "error", "event": event, "output": message}
+    await _send_manager_json(manager, websocket, payload)
+
+
+async def _send_manager_json(manager: Any, websocket: Any, payload: Dict[str, Any]) -> None:
+    send_json = getattr(manager, "send_json", None)
+    if callable(send_json):
+        try:
+            result = send_json(websocket, payload)
+            if asyncio.iscoroutine(result):
+                await result
+            return
+        except Exception:
+            logger.debug("Manager error delivery failed", exc_info=True)
+    try:
+        await websocket.send_json(payload)
+    except Exception:
+        logger.debug("WebSocket error delivery failed", exc_info=True)
+
+
+def parse_subscribe_message(data: str) -> Optional[Dict[str, Any]]:
+    """Return a normalized subscription request for JSON subscribe frames."""
+    stripped = data.strip()
+    if not stripped.startswith("{"):
+        return None
+    try:
+        message = json.loads(stripped)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(message, dict):
+        return None
+
+    message_type = str(message.get("type") or message.get("action") or message.get("command") or "").lower()
+    is_subscribe = message_type in {"subscribe", "task_subscribe", "task-subscribe", "watch"}
+    if not is_subscribe:
+        return None
+
+    task_id = message.get("task_id") or message.get("taskId") or message.get("stream_id") or message.get("streamId")
+    if not task_id and isinstance(message.get("task"), dict):
+        task_id = message["task"].get("id") or message["task"].get("task_id")
+    if not task_id:
+        return None
+
+    try:
+        after_seq = int(message.get("after_seq", message.get("afterSequence", 0)) or 0)
+    except (TypeError, ValueError):
+        after_seq = 0
+    return {"task_id": str(task_id), "after_seq": max(0, after_seq)}
+
+
+async def handle_subscribe_command(websocket, message: Dict[str, Any], manager) -> None:
+    subscription = _attach_socket_to_task(
+        manager,
+        websocket,
+        message["task_id"],
+        after_seq=message.get("after_seq", 0),
+        create_if_missing=True,
+    )
+    if subscription is None:
+        await _send_manager_error(
+            manager,
+            websocket,
+            "subscription_failed",
+            f"Unable to subscribe to task {message['task_id']}",
+        )
 
 
 async def handle_human_feedback(data: str):
@@ -357,15 +563,26 @@ async def handle_websocket_communication(websocket, manager):
                 raise
             except Exception as e:
                 logger.error(f"Error running task: {e}\n{traceback.format_exc()}")
-                await websocket.send_json(
-                    {
-                        "type": "logs",
-                        "content": "error",
-                        "output": f"Error: {e}",
-                    }
+                await _send_manager_error(
+                    manager,
+                    websocket,
+                    "task_failed",
+                    f"Error: {e}",
                 )
 
         return asyncio.create_task(safe_run())
+
+    async def send_pong() -> None:
+        send_text = getattr(manager, "send_text", None)
+        if callable(send_text):
+            try:
+                result = send_text(websocket, "pong")
+                if asyncio.iscoroutine(result):
+                    await result
+                return
+            except Exception:
+                logger.debug("Managed pong delivery failed", exc_info=True)
+        await websocket.send_text("pong")
 
     try:
         while True:
@@ -374,7 +591,10 @@ async def handle_websocket_communication(websocket, manager):
                 logger.info(f"Received WebSocket message: {data[:50]}..." if len(data) > 50 else data)
                 
                 if data == "ping":
-                    await websocket.send_text("pong")
+                    await send_pong()
+                elif parse_subscribe_message(data) is not None:
+                    subscription_request = parse_subscribe_message(data)
+                    await handle_subscribe_command(websocket, subscription_request, manager)
                 elif running_task and not running_task.done() and is_human_feedback_message(data):
                     await websocket.state.human_feedback.put(data)
                 elif running_task and not running_task.done():
@@ -382,12 +602,14 @@ async def handle_websocket_communication(websocket, manager):
                     logger.warning(
                         f"Received request while task is already running. Request data preview: {data[: min(20, len(data))]}..."
                     )
-                    await websocket.send_json(
+                    await _send_manager_json(
+                        manager,
+                        websocket,
                         {
                             "type": "logs",
                             "content": "warning",
                             "output": "Task already running. Please wait.",
-                        }
+                        },
                     )
                 # Normalize command detection by checking startswith after stripping whitespace
                 elif data.strip().startswith("start"):
@@ -405,11 +627,16 @@ async def handle_websocket_communication(websocket, manager):
                     error_msg = f"Error: Unknown command or not enough parameters provided. Received: '{data[:100]}...'" if len(data) > 100 else f"Error: Unknown command or not enough parameters provided. Received: '{data}'"
                     logger.error(error_msg)
                     print(error_msg)
-                    await websocket.send_json({
-                        "type": "error",
-                        "content": "error",
-                        "output": "Unknown command received by server"
-                    })
+                    await _send_manager_json(
+                        manager,
+                        websocket,
+                        {
+                            "type": "error",
+                            "content": "error",
+                            "event": "unknown_command",
+                            "output": "Unknown command received by server",
+                        },
+                    )
             except WebSocketDisconnect:
                 # A closed tab or a new research run closing the old socket is a
                 # normal disconnect, not an error. Let the endpoint clean it up.

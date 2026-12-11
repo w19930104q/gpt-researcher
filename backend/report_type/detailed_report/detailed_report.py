@@ -5,6 +5,7 @@ from typing import List, Dict, Set, Optional, Any
 from fastapi import WebSocket
 
 from gpt_researcher import GPTResearcher
+from backend.server.event_stream import stage_context
 
 
 class DetailedReport:
@@ -81,12 +82,18 @@ class DetailedReport:
         return f"detailed_{timestamp}_{query_hash}"
 
     async def run(self) -> str:
-        await self._initial_research()
-        subtopics = await self._get_all_subtopics()
-        report_introduction = await self.gpt_researcher.write_introduction()
-        _, report_body = await self._generate_subtopic_reports(subtopics)
+        websocket = getattr(self, "websocket", None)
+        async with stage_context(websocket, "initial_research", "Running initial research"):
+            await self._initial_research()
+        async with stage_context(websocket, "planning_subtopics", "Planning report subtopics"):
+            subtopics = await self._get_all_subtopics()
+        async with stage_context(websocket, "writing_introduction", "Writing introduction"):
+            report_introduction = await self.gpt_researcher.write_introduction()
+        async with stage_context(websocket, "writing_subtopic_reports", "Writing each chapter"):
+            _, report_body = await self._generate_subtopic_reports(subtopics)
         self.gpt_researcher.visited_urls.update(self.global_urls)
-        report = await self._construct_detailed_report(report_introduction, report_body)
+        async with stage_context(websocket, "assembling_detailed_report", "Assembling final detailed report"):
+            report = await self._construct_detailed_report(report_introduction, report_body)
         return report
 
     async def _initial_research(self) -> None:
@@ -179,10 +186,16 @@ class DetailedReport:
         )
 
         # Write subtopic report (images are pre-generated at the main research level)
-        subtopic_report = await subtopic_assistant.write_report(
-            existing_headers=self.existing_headers,
-            relevant_written_contents=relevant_contents,
-        )
+        async with stage_context(
+            getattr(self, "websocket", None),
+            f"writing_chapter:{current_subtopic_task}",
+            f"Writing chapter: {current_subtopic_task}",
+            metadata={"subtopic": current_subtopic_task},
+        ):
+            subtopic_report = await subtopic_assistant.write_report(
+                existing_headers=self.existing_headers,
+                relevant_written_contents=relevant_contents,
+            )
 
         self.gpt_researcher.add_costs(subtopic_assistant.get_costs())
         self.global_written_sections.extend(self.gpt_researcher.extract_sections(subtopic_report))

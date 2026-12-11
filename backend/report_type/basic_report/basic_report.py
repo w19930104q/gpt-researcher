@@ -4,6 +4,7 @@ from fastapi import WebSocket
 from typing import Any
 
 from gpt_researcher import GPTResearcher
+from backend.server.event_stream import stage_context
 
 
 class BasicReport:
@@ -70,6 +71,9 @@ class BasicReport:
         return f"research_{timestamp}_{query_hash}"
 
     async def run(self):
-        await self.gpt_researcher.conduct_research()
-        report = await self.gpt_researcher.write_report()
+        websocket = getattr(self, "websocket", None)
+        async with stage_context(websocket, "research_sources", "Gathering and researching sources"):
+            await self.gpt_researcher.conduct_research()
+        async with stage_context(websocket, "report_writing", "Writing the report"):
+            report = await self.gpt_researcher.write_report()
         return report

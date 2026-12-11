@@ -422,6 +422,25 @@ async def websocket_endpoint(websocket: WebSocket):
         await websocket.close(code=1008)
         return
     await manager.connect(websocket)
+    query_task_id = (
+        websocket.query_params.get("task_id")
+        or websocket.query_params.get("taskId")
+        or websocket.query_params.get("stream_id")
+    )
+    if query_task_id:
+        # Late subscribers receive the complete replay through the broker.  A
+        # query-scoped subscription can also wait for the first ``start`` frame
+        # carrying the same task id.
+        try:
+            query_after_seq = int(websocket.query_params.get("after_seq", "0") or 0)
+        except (TypeError, ValueError):
+            query_after_seq = 0
+        manager.subscribe_task(
+            websocket,
+            query_task_id,
+            max(0, query_after_seq),
+            create_if_missing=True,
+        )
     try:
         await handle_websocket_communication(websocket, manager)
     except WebSocketDisconnect as e:

@@ -9,6 +9,9 @@ const GPTResearcher = (() => {
   let isFirstReport = true; // Flag to track if this is the first report
   let chatContainer = null; // Global reference to chat container
   let lastRequestData = null; // Store the last request data for reconnection
+  let currentTaskId = null; // Task-scoped event stream id
+  let lastEventSequence = 0; // Last ordered event sequence observed
+  let currentStageLabel = ''; // Human-readable active stage
 
   // Add WebSocket monitoring variables
   let socket = null;
@@ -785,6 +788,12 @@ const GPTResearcher = (() => {
     allReports = '';
     currentReport = '';
     isFirstReport = true;
+    currentTaskId = `task_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    lastEventSequence = 0;
+    currentStageLabel = '';
+    // A fresh form submission creates a new task stream.  Automatic reconnects
+    // retain lastRequestData/currentTaskId and re-subscribe to that stream.
+    lastRequestData = null;
 
     // Hide the download bar
     const stickyDownloadsBar = document.getElementById('stickyDownloadsBar');
@@ -822,8 +831,11 @@ const GPTResearcher = (() => {
 
   const listenToSockEvents = () => {
     const { protocol, host, pathname } = window.location
-    const ws_uri = `${protocol === 'https:' ? 'wss:' : 'ws:'
+    let ws_uri = `${protocol === 'https:' ? 'wss:' : 'ws:'
       }//${host}${pathname}ws`
+    if (currentTaskId && isResearchActive) {
+      ws_uri += `?task_id=${encodeURIComponent(currentTaskId)}&after_seq=${lastEventSequence || 0}`
+    }
 
     // Set a timeout for connection - if it takes too long, stop the spinner
     connectionTimeout = setTimeout(() => {
@@ -856,6 +868,43 @@ const GPTResearcher = (() => {
     let reportContent = ''; // Store the report content for history
     let downloadLinkData = null; // Store download links
 
+    const stageDisplayName = (data) => {
+      const rawLabel = data.stage_label || data.label || data.message ||
+        data.stage || data.phase || data.name || 'research stage';
+      return String(rawLabel).replace(/[_:]+/g, ' ').replace(/\s+/g, ' ').trim();
+    };
+
+    const updateStageStatus = (label) => {
+      currentStageLabel = label || '';
+      const statusElement = document.getElementById('status');
+      if (statusElement) {
+        statusElement.textContent = label
+          ? `Research in progress: ${label}`
+          : 'Research in progress...';
+        statusElement.style.display = 'block';
+      }
+    };
+
+    const failResearch = (data) => {
+      const message = data?.error?.message || data?.output || data?.message ||
+        'The research task failed before a complete report was produced.';
+      isResearchActive = false;
+      currentStageLabel = '';
+      updateState('error');
+      const statusElement = document.getElementById('status');
+      if (statusElement) {
+        statusElement.textContent = `Research failed: ${message}`;
+        statusElement.style.display = 'block';
+      }
+      showToast(`Research failed: ${message}`, 6000);
+      addAgentResponse({ output: `❌ Research failed: ${message}` });
+      const reportContainer = document.getElementById('reportContainer');
+      if (reportContainer && reportContainer.classList && reportContainer.classList.add) {
+        reportContainer.classList.add('stream-failed');
+      }
+      updateWebSocketStatus();
+    };
+
     socket.onmessage = (event) => {
       // Reset reconnect attempts on successful message
       reconnectAttempts = 0;
@@ -867,6 +916,55 @@ const GPTResearcher = (() => {
       messagesReceived++;
       lastActivityTime = Date.now();
       updateWebSocketStatus();
+
+      if (data.task_id) {
+        currentTaskId = String(data.task_id);
+      }
+      if (Number.isInteger(data.seq) && data.seq > lastEventSequence) {
+        lastEventSequence = data.seq;
+      }
+
+      const isTaskFailure = data.type === 'error' ||
+        data.type === 'task_failed' ||
+        data.type === 'failed' ||
+        data.event === 'task_failed' ||
+        (data.type === 'logs' && (data.content === 'error' || data.content === 'task_failed'));
+      if (isTaskFailure) {
+        failResearch(data);
+        return;
+      }
+
+      const isStageEvent = data.type === 'stage' ||
+        data.type === 'stage_start' ||
+        data.type === 'stage_end' ||
+        (typeof data.event === 'string' && data.event.startsWith('stage_'));
+      if (isStageEvent) {
+        const stageEvent = data.event || data.type;
+        if (stageEvent === 'stage_start') {
+          updateStageStatus(stageDisplayName(data));
+        } else if (stageEvent === 'stage_end' &&
+                   (data.status === 'failed' || data.error)) {
+          failResearch(data);
+          return;
+        }
+      } else if ((data.type === 'task' && data.event === 'task_started') ||
+                 data.type === 'task_started') {
+        updateStageStatus('Starting research');
+      } else if ((data.type === 'task' && data.event === 'task_succeeded') ||
+                 data.type === 'task_succeeded' || data.type === 'complete') {
+        if (typeof data.report === 'string' && data.report) {
+          allReports = data.report;
+          writeReport({ output: allReports, type: 'report' }, converter, true, false);
+          const reportContainer = document.getElementById('reportContainer');
+          if (reportContainer && reportContainer.classList && reportContainer.classList.remove) {
+            reportContainer.classList.remove('stream-failed');
+          }
+        }
+      } else if (data.type === 'report_reset' || data.event === 'report_reset') {
+        // A failed streaming attempt followed by a retry starts a fresh content stream.
+        allReports = '';
+        reportContent = '';
+      }
 
       if (data.type === 'logs') {
         if (data.content === 'subqueries' && data.metadata && Array.isArray(data.metadata)) {
@@ -889,22 +987,36 @@ const GPTResearcher = (() => {
         updateState('finished')
         downloadLinkData = updateDownloadLink(data)
         isResearchActive = false;
+        const finalMarkdown = typeof data.report === 'string' && data.report
+          ? data.report
+          : allReports;
+        if (typeof data.report === 'string' && data.report) {
+          allReports = data.report;
+        }
+        const reportContainer = document.getElementById('reportContainer');
+        if (reportContainer && reportContainer.classList && reportContainer.classList.remove) {
+          reportContainer.classList.remove('stream-failed');
+        }
 
         // Finalize the complete Markdown for every report type.
-        if (allReports) {
-          const finalData = { output: allReports, type: 'report' };
+        if (finalMarkdown) {
+          const finalData = { output: finalMarkdown, type: 'report' };
           writeReport(finalData, converter, true, false); // isFinal=true, append=false
         }
 
         // Save to history now that research is complete
-        if (reportContent && downloadLinkData) {
-          saveToHistory(reportContent, downloadLinkData);
+        // allReports survives socket reconnects; the per-connection
+        // reportContent only contains chunks received on the current socket.
+        const historyMarkdown = finalMarkdown || reportContent;
+        if (historyMarkdown && downloadLinkData) {
+          saveToHistory(historyMarkdown, downloadLinkData);
 
           // Reset variables for next research session
           reportContent = '';
           allReports = '';
           currentReport = '';
           isFirstReport = true;
+          currentStageLabel = '';
         }
 
         // Update WebSocket status
@@ -969,6 +1081,7 @@ const GPTResearcher = (() => {
       }
 
       const requestData = {
+        task_id: currentTaskId,
         task: task,
         report_type: report_type,
         report_source: report_source,
@@ -1274,11 +1387,19 @@ const GPTResearcher = (() => {
       default:
         setReportActionsStatus('disabled')
     }
-    document.getElementById('status').innerHTML = status
-    if (document.getElementById('status').innerHTML == '') {
-      document.getElementById('status').style.display = 'none'
+    const statusElement = document.getElementById('status');
+    if (state === 'error') {
+      statusElement.className = 'alert alert-danger';
+    } else if (state === 'finished') {
+      statusElement.className = 'alert alert-success';
     } else {
-      document.getElementById('status').style.display = 'block'
+      statusElement.className = 'alert alert-info';
+    }
+    statusElement.innerHTML = status
+    if (statusElement.innerHTML == '') {
+      statusElement.style.display = 'none'
+    } else {
+      statusElement.style.display = 'block'
     }
   }
 
